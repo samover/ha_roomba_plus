@@ -608,6 +608,36 @@ class MaintenanceStore:
             cloud = 0
         return local.timestamp() > cloud + 60
 
+    def _adopt_reset_without_minutes(
+        self, slot: str, entry: Mapping[str, Any], current_hr: int
+    ) -> bool:
+        """Take over a reset made in the iRobot app from a record that has
+        no minutes yet. True when the baseline moved.
+
+        Such a record still says when the part was reset and, with
+        `counter` (percent used) at 0, that it is new: it counts from
+        now. Only a reset later than the one stored is taken, so the
+        next polls of the same record do not move the start, and only
+        with a known hour meter: from hour 0 the part would be as old as
+        the robot. The first report with minutes then sets the exact
+        baseline.
+        """
+        try:
+            is_new = int(entry["counter"]) == 0
+        except (KeyError, TypeError, ValueError):
+            return False
+        reset_at = _iso_from_epoch(entry.get("last_updated_ts"))
+        cloud = _parse(reset_at)
+        if not is_new or cloud is None or current_hr <= 0:
+            return False
+        local = _parse(getattr(self, f"{slot}_reset_at", None))
+        if local is not None and cloud <= local:
+            return False
+        setattr(self, f"{slot}_reset_hr", int(current_hr))
+        setattr(self, f"{slot}_reset_at", reset_at)
+        setattr(self, f"{slot}_baseline_seeded", True)
+        return True
+
     def _cloud_minutes(self, role: str) -> tuple[int, int] | None:
         """(used, remaining) minutes of a role's cloud counter, or None
         without a usable minute counter."""
@@ -846,6 +876,8 @@ class MaintenanceStore:
             if remaining is None:
                 remaining = entry.get("minutes_remaining")
             if remaining is None:
+                if self._adopt_reset_without_minutes(slot, entry, current_hr):
+                    changed = True
                 continue
             try:
                 used_hr = int(int(entry["count_used"]) // 60)

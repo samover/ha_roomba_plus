@@ -12,6 +12,7 @@ daredevil+2.6.0) — see tests/fixtures/irobot_parts_i3plus.json.
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -87,6 +88,76 @@ class TestTheJSeriesParts:
         store.hydrate_from_cloud_parts(self._J9, 1556)
         assert store.cloud_remaining_hours(IROBOT_PART_ROLE_MAIN_BRUSH) == 112
         assert store.cloud_remaining_hours(IROBOT_PART_ROLE_FILTER) == 0
+
+
+class TestAResetInTheAppBeforeTheCloudHasHours:
+    """A part reset in the iRobot app: until the cloud has hours for it
+    again, the record has the new reset date and 0 % used, and no
+    minutes (a Combo, parts 46 and 47)."""
+
+    _OLD = {"part_id": "46", "count_type": "minutes", "count_used": 3594,
+            "count_remaining": 0, "minutes_remaining": 0, "counter": 100,
+            "last_updated_ts": 1790000000}
+    _RESET = {"part_id": "46", "count_type": "minutes", "count_used": None,
+              "count_remaining": None, "minutes_remaining": None, "counter": 0,
+              "last_updated_ts": 1798000000}
+
+    def _worn(self) -> MaintenanceStore:
+        store = MaintenanceStore()
+        store.hydrate_from_cloud_parts([self._OLD], 484)
+        assert "filter" in store.due_items({"bbrun": {"hr": 484}}, {})
+        return store
+
+    def test_the_new_part_counts_from_the_reset(self):
+        store = self._worn()
+        store.hydrate_from_cloud_parts([self._RESET], 484)
+        assert store.filter_reset_hr == 484
+        assert datetime.fromisoformat(store.filter_reset_at).timestamp() == 1798000000
+        assert "filter" not in store.due_items({"bbrun": {"hr": 484}}, {})
+
+    def test_a_later_poll_does_not_move_the_start(self):
+        store = self._worn()
+        store.hydrate_from_cloud_parts([self._RESET], 484)
+        store.hydrate_from_cloud_parts([self._RESET], 490)
+        assert store.filter_reset_hr == 484
+
+    def test_the_first_whole_report_takes_over(self):
+        store = self._worn()
+        store.hydrate_from_cloud_parts([self._RESET], 484)
+        store.hydrate_from_cloud_parts([{
+            **self._RESET, "count_used": 60, "count_remaining": 3540,
+            "minutes_remaining": 3540, "counter": 2}], 486)
+        assert store.filter_reset_hr == 485
+        assert store.cloud_remaining_hours(IROBOT_PART_ROLE_FILTER) == 59
+
+    def test_it_waits_for_the_hour_meter(self):
+        """At hour 0 the new part would become as old as the robot."""
+        store = MaintenanceStore()
+        store.hydrate_from_cloud_parts([self._RESET], 0)
+        assert store.filter_reset_at is None
+        store.hydrate_from_cloud_parts([self._RESET], 484)
+        assert store.filter_reset_hr == 484
+
+    @pytest.mark.parametrize("change", [
+        {"counter": None},                  # does not say the part is new
+        {"counter": "x"},
+        {"counter": 100},
+        {"count_used": 3594, "counter": 100},  # the old part's minutes (#200)
+        {"last_updated_ts": None},
+        {"last_updated_ts": 1790000000},    # no reset since the last report
+    ])
+    def test_other_half_reports_still_wait(self, change):
+        store = self._worn()
+        before = (store.filter_reset_hr, store.filter_reset_at)
+        store.hydrate_from_cloud_parts([{**self._RESET, **change}], 484)
+        assert (store.filter_reset_hr, store.filter_reset_at) == before
+
+    def test_a_later_reset_in_home_assistant_stands(self):
+        store = self._worn()
+        store.reset_filter(480)
+        at = store.filter_reset_at
+        store.hydrate_from_cloud_parts([{**self._RESET, "last_updated_ts": 1790000100}], 484)
+        assert (store.filter_reset_hr, store.filter_reset_at) == (480, at)
 
 
 class TestEveryClassicSeries:
